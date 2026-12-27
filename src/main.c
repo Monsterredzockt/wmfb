@@ -1,4 +1,6 @@
 #define _XOPEN_SOURCE 700
+#include "context_menu.h"
+#include "file_view.h"
 #include "fs_ops.h"
 #include "history.h"
 #include "places.h"
@@ -12,22 +14,34 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define PAD 8
-#define NAV_H 38
-#define ACTION_H 38
-#define STATUS_H 26
-#define SIDEBAR_W 180
-#define HEADER_H 20
+#define PAD        8
+#define NAV_H      40
+#define STATUS_H   26
+#define SIDEBAR_W  176
+#define HDR_H      24
 #define INIT_WIN_W 980
 #define INIT_WIN_H 580
-#define MIN_WIN_W 880
-#define MIN_WIN_H 420
+#define MIN_WIN_W  760
+#define MIN_WIN_H  420
 
 typedef enum {
     CLIP_NONE = 0,
     CLIP_COPY,
     CLIP_CUT
 } ClipMode;
+
+typedef enum {
+    CTX_OPEN = 1,
+    CTX_CUT,
+    CTX_COPY,
+    CTX_PASTE,
+    CTX_RENAME,
+    CTX_DELETE,
+    CTX_MKDIR,
+    CTX_REFRESH,
+    CTX_TOGGLE_HIDDEN,
+    CTX_PROPERTIES
+} ContextItemId;
 
 typedef struct {
     ClipMode mode;
@@ -39,41 +53,29 @@ typedef struct {
     WMScreen *scr;
     WMWindow *win;
 
-    /* Navigation bar */
+    /* Single slim navigation toolbar */
     WMFrame *nav_frame;
     WMButton *back_btn;
     WMButton *fwd_btn;
     WMButton *up_btn;
     WMButton *home_btn;
-    WMButton *refresh_btn;
     WMTextField *path_field;
     WMButton *go_btn;
-
-    /* Action & view bar */
-    WMFrame *action_frame;
-    WMButton *open_btn;
-    WMButton *mkdir_btn;
-    WMButton *rename_btn;
-    WMButton *copy_btn;
-    WMButton *cut_btn;
-    WMButton *paste_btn;
-    WMButton *delete_btn;
-    WMButton *info_btn;
+    WMButton *refresh_btn;
     WMButton *hidden_chk;
-    WMPopUpButton *sort_popup;
 
     /* Main content area */
     WMLabel *places_label;
     WMList *places_list;
-    WMLabel *header_label;
-    WMList *file_list;
+    FileView *file_view;
 
     /* Status bar */
     WMFrame *status_frame;
     WMLabel *status_label;
     WMLabel *clip_label;
 
-    /* Properties dialog */
+    /* Context menu & Properties dialog */
+    ContextMenu *ctx_menu;
     WMWindow *info_win;
 
     /* State */
@@ -131,23 +133,10 @@ static const FileEntry *get_selected_entry(const AppState *app) {
     return &app->listing.entries[app->selected_row];
 }
 
-static void update_button_states(AppState *app) {
+static void update_nav_states(AppState *app) {
     WMSetButtonEnabled(app->back_btn, history_can_back(&app->history));
     WMSetButtonEnabled(app->fwd_btn, history_can_forward(&app->history));
     WMSetButtonEnabled(app->up_btn, strcmp(app->listing.path, "/") != 0);
-
-    const FileEntry *e = get_selected_entry(app);
-    bool has_entry = (e != NULL);
-    bool has_real_entry = (e != NULL && !e->is_parent);
-
-    WMSetButtonEnabled(app->open_btn, has_entry);
-    WMSetButtonEnabled(app->rename_btn, has_real_entry);
-    WMSetButtonEnabled(app->copy_btn, has_real_entry);
-    WMSetButtonEnabled(app->cut_btn, has_real_entry);
-    WMSetButtonEnabled(app->delete_btn, has_real_entry);
-    WMSetButtonEnabled(app->info_btn, has_entry);
-    WMSetButtonEnabled(app->paste_btn, app->clip.mode != CLIP_NONE);
-
     update_clipboard_label(app);
 }
 
@@ -202,7 +191,7 @@ static void populate_places_list(AppState *app) {
 }
 
 static bool reload_directory(AppState *app, const char *path, bool push_history,
-                             const char *select_name) {
+                             const char *select_name, bool reset_scroll) {
     DirListing next;
     dir_listing_init(&next);
 
@@ -210,7 +199,6 @@ static bool reload_directory(AppState *app, const char *path, bool push_history,
     if (err != 0) {
         show_errno_alert(app, "Verzeichnis öffnen", path, err);
         dir_listing_free(&next);
-        /* Restore path bar to current valid directory. */
         if (app->listing.path[0] != '\0') {
             WMSetTextFieldText(app->path_field, app->listing.path);
         }
@@ -224,32 +212,22 @@ static bool reload_directory(AppState *app, const char *path, bool push_history,
         history_push(&app->history, app->listing.path);
     }
 
-    app->updating_ui = true;
-    WMClearList(app->file_list);
-
     int sel_row = -1;
-    char row_buf[PATH_MAX + 256];
-    for (int i = 0; i < app->listing.count; i++) {
-        fs_format_entry_row(&app->listing.entries[i], row_buf, sizeof(row_buf));
-        WMAddListItem(app->file_list, row_buf);
-        if (select_name && strcmp(app->listing.entries[i].name, select_name) == 0) {
-            sel_row = i;
+    if (select_name && select_name[0] != '\0') {
+        for (int i = 0; i < app->listing.count; i++) {
+            if (strcmp(app->listing.entries[i].name, select_name) == 0) {
+                sel_row = i;
+                break;
+            }
         }
     }
+    app->selected_row = sel_row;
 
-    if (sel_row >= 0) {
-        WMSelectListItem(app->file_list, sel_row);
-        app->selected_row = sel_row;
-    } else {
-        WMUnselectAllListItems(app->file_list);
-        app->selected_row = -1;
-    }
-    app->updating_ui = false;
-
+    file_view_set_listing(app->file_view, &app->listing, app->sort_mode, sel_row, reset_scroll);
     WMSetTextFieldText(app->path_field, app->listing.path);
     update_window_title(app);
     sync_places_selection(app);
-    update_button_states(app);
+    update_nav_states(app);
     update_status_summary(app);
     return true;
 }
@@ -264,7 +242,7 @@ static void navigate_to(AppState *app, const char *path) {
         WMSetTextFieldText(app->path_field, app->listing.path);
         return;
     }
-    reload_directory(app, resolved, true, NULL);
+    reload_directory(app, resolved, true, NULL, true);
 }
 
 static void close_info_dialog(AppState *app) {
@@ -277,8 +255,7 @@ static void close_info_dialog(AppState *app) {
 
 static void on_info_close(WMWidget *w, void *data) {
     (void)w;
-    AppState *app = data;
-    close_info_dialog(app);
+    close_info_dialog(data);
 }
 
 static void show_info_dialog(AppState *app) {
@@ -321,7 +298,7 @@ static void open_selected_entry(AppState *app) {
         return;
     }
     if (e->is_dir) {
-        reload_directory(app, e->full_path, true, NULL);
+        reload_directory(app, e->full_path, true, NULL, true);
         return;
     }
     int err = fs_open_external(e->full_path);
@@ -339,7 +316,7 @@ static void action_back(AppState *app) {
     if (prev) {
         char copy[PATH_MAX];
         snprintf(copy, sizeof(copy), "%s", prev);
-        reload_directory(app, copy, false, NULL);
+        reload_directory(app, copy, false, NULL, true);
     }
 }
 
@@ -348,7 +325,7 @@ static void action_forward(AppState *app) {
     if (next) {
         char copy[PATH_MAX];
         snprintf(copy, sizeof(copy), "%s", next);
-        reload_directory(app, copy, false, NULL);
+        reload_directory(app, copy, false, NULL, true);
     }
 }
 
@@ -358,7 +335,7 @@ static void action_up(AppState *app) {
     }
     char parent[PATH_MAX];
     if (fs_parent_path(app->listing.path, parent, sizeof(parent)) == 0) {
-        reload_directory(app, parent, true, NULL);
+        reload_directory(app, parent, true, NULL, true);
     }
 }
 
@@ -373,7 +350,8 @@ static void action_refresh(AppState *app) {
         snprintf(prev_name, sizeof(prev_name), "%s", e->name);
     }
     populate_places_list(app);
-    if (reload_directory(app, app->listing.path, false, prev_name[0] ? prev_name : NULL)) {
+    if (reload_directory(app, app->listing.path, false,
+                         prev_name[0] ? prev_name : NULL, false)) {
         set_status(app, "Status: neu geladen.");
     }
 }
@@ -413,7 +391,7 @@ static void action_mkdir(AppState *app) {
         return;
     }
 
-    reload_directory(app, app->listing.path, false, name);
+    reload_directory(app, app->listing.path, false, name, false);
     char msg[NAME_MAX + 64];
     snprintf(msg, sizeof(msg), "Ordner „%s“ erstellt.", name);
     set_status(app, msg);
@@ -459,7 +437,7 @@ static void action_rename(AppState *app) {
         return;
     }
 
-    reload_directory(app, app->listing.path, false, new_name);
+    reload_directory(app, app->listing.path, false, new_name, false);
     char msg[NAME_MAX + 64];
     snprintf(msg, sizeof(msg), "Umbenannt in „%s“.", new_name);
     set_status(app, msg);
@@ -475,7 +453,7 @@ static void action_clipboard_set(AppState *app, ClipMode mode) {
     app->clip.mode = mode;
     snprintf(app->clip.path, sizeof(app->clip.path), "%s", e->full_path);
     snprintf(app->clip.name, sizeof(app->clip.name), "%s", e->name);
-    update_button_states(app);
+    update_nav_states(app);
 
     char msg[NAME_MAX + 64];
     snprintf(msg, sizeof(msg), "%s: „%s“ vorgemerkt.",
@@ -499,7 +477,7 @@ static void action_paste(AppState *app) {
             app->clip.mode = CLIP_NONE;
             app->clip.path[0] = '\0';
             app->clip.name[0] = '\0';
-            update_button_states(app);
+            update_nav_states(app);
             set_status(app, "Status: Quelle und Ziel sind identisch.");
         } else {
             show_error_alert(app, "Kopieren",
@@ -549,7 +527,7 @@ static void action_paste(AppState *app) {
         return;
     }
 
-    reload_directory(app, app->listing.path, false, pasted_name);
+    reload_directory(app, app->listing.path, false, pasted_name, false);
     char msg[NAME_MAX + 64];
     snprintf(msg, sizeof(msg), "Eingefügt: „%s“.", pasted_name);
     set_status(app, msg);
@@ -606,14 +584,14 @@ static void action_delete(AppState *app) {
         app->clip.name[0] = '\0';
     }
 
-    reload_directory(app, app->listing.path, false, NULL);
+    reload_directory(app, app->listing.path, false, NULL, false);
     char msg[NAME_MAX + 64];
     snprintf(msg, sizeof(msg), "Gelöscht: „%s“.", target_name);
     set_status(app, msg);
 }
 
-static void action_toggle_hidden(AppState *app, bool from_key) {
-    if (from_key) {
+static void action_toggle_hidden(AppState *app, bool from_external) {
+    if (from_external) {
         app->show_hidden = !app->show_hidden;
         WMSetButtonSelected(app->hidden_chk, app->show_hidden ? 1 : 0);
     } else {
@@ -624,41 +602,124 @@ static void action_toggle_hidden(AppState *app, bool from_key) {
     if (e) {
         snprintf(prev_name, sizeof(prev_name), "%s", e->name);
     }
-    reload_directory(app, app->listing.path, false, prev_name[0] ? prev_name : NULL);
+    reload_directory(app, app->listing.path, false,
+                     prev_name[0] ? prev_name : NULL, false);
 }
 
-/* Widget callbacks */
+static void on_context_menu_action(int item_id, void *data) {
+    AppState *app = data;
+    switch (item_id) {
+        case CTX_OPEN:
+            open_selected_entry(app);
+            break;
+        case CTX_CUT:
+            action_clipboard_set(app, CLIP_CUT);
+            break;
+        case CTX_COPY:
+            action_clipboard_set(app, CLIP_COPY);
+            break;
+        case CTX_PASTE:
+            action_paste(app);
+            break;
+        case CTX_RENAME:
+            action_rename(app);
+            break;
+        case CTX_DELETE:
+            action_delete(app);
+            break;
+        case CTX_MKDIR:
+            action_mkdir(app);
+            break;
+        case CTX_REFRESH:
+            action_refresh(app);
+            break;
+        case CTX_TOGGLE_HIDDEN:
+            action_toggle_hidden(app, true);
+            break;
+        case CTX_PROPERTIES:
+            show_info_dialog(app);
+            break;
+        default:
+            break;
+    }
+}
+
+/* FileView callbacks */
+static void on_file_view_select(int row, void *data) {
+    AppState *app = data;
+    app->selected_row = row;
+    update_status_summary(app);
+}
+
+static void on_file_view_open(int row, void *data) {
+    AppState *app = data;
+    app->selected_row = row;
+    open_selected_entry(app);
+}
+
+static void on_file_view_sort(SortMode mode, void *data) {
+    AppState *app = data;
+    app->sort_mode = mode;
+    const FileEntry *e = get_selected_entry(app);
+    char prev_name[NAME_MAX + 1] = {0};
+    if (e) {
+        snprintf(prev_name, sizeof(prev_name), "%s", e->name);
+    }
+    reload_directory(app, app->listing.path, false,
+                     prev_name[0] ? prev_name : NULL, false);
+}
+
+static void on_file_view_context(int row, int root_x, int root_y, void *data) {
+    AppState *app = data;
+    app->selected_row = row;
+    update_status_summary(app);
+
+    const FileEntry *e = get_selected_entry(app);
+    bool can_paste = (app->clip.mode != CLIP_NONE);
+    const char *hidden_label = app->show_hidden ? "Versteckte ausblenden" : "Versteckte anzeigen";
+
+    ContextMenuItem items[16];
+    int n = 0;
+
+    if (!e) {
+        items[n++] = (ContextMenuItem){ CTX_MKDIR, "Neuer Ordner...", "Ctrl+Shift+N", true, false };
+        items[n++] = (ContextMenuItem){ CTX_PASTE, "Einfügen", "Ctrl+V", can_paste, false };
+        items[n++] = (ContextMenuItem){ 0, NULL, NULL, false, true };
+        items[n++] = (ContextMenuItem){ CTX_REFRESH, "Neu laden", "F5", true, false };
+        items[n++] = (ContextMenuItem){ CTX_TOGGLE_HIDDEN, hidden_label, "Ctrl+H", true, false };
+    } else if (e->is_parent) {
+        items[n++] = (ContextMenuItem){ CTX_OPEN, "Öffnen", "Enter", true, false };
+        items[n++] = (ContextMenuItem){ 0, NULL, NULL, false, true };
+        items[n++] = (ContextMenuItem){ CTX_PROPERTIES, "Eigenschaften...", "Ctrl+I", true, false };
+    } else {
+        items[n++] = (ContextMenuItem){ CTX_OPEN, "Öffnen", "Enter", true, false };
+        items[n++] = (ContextMenuItem){ 0, NULL, NULL, false, true };
+        items[n++] = (ContextMenuItem){ CTX_CUT, "Ausschneiden", "Ctrl+X", true, false };
+        items[n++] = (ContextMenuItem){ CTX_COPY, "Kopieren", "Ctrl+C", true, false };
+        items[n++] = (ContextMenuItem){ CTX_PASTE, "Einfügen", "Ctrl+V", can_paste, false };
+        items[n++] = (ContextMenuItem){ 0, NULL, NULL, false, true };
+        items[n++] = (ContextMenuItem){ CTX_RENAME, "Umbenennen...", "F2", true, false };
+        items[n++] = (ContextMenuItem){ CTX_DELETE, "Löschen...", "Entf", true, false };
+        items[n++] = (ContextMenuItem){ 0, NULL, NULL, false, true };
+        items[n++] = (ContextMenuItem){ CTX_MKDIR, "Neuer Ordner...", "Ctrl+Shift+N", true, false };
+        items[n++] = (ContextMenuItem){ CTX_REFRESH, "Neu laden", "F5", true, false };
+        items[n++] = (ContextMenuItem){ CTX_TOGGLE_HIDDEN, hidden_label, "Ctrl+H", true, false };
+        items[n++] = (ContextMenuItem){ 0, NULL, NULL, false, true };
+        items[n++] = (ContextMenuItem){ CTX_PROPERTIES, "Eigenschaften...", "Ctrl+I", true, false };
+    }
+
+    context_menu_popup(app->ctx_menu, items, n, root_x, root_y,
+                       on_context_menu_action, app);
+}
+
+/* Toolbar & sidebar callbacks */
 static void on_back_clicked(WMWidget *w, void *data) { (void)w; action_back(data); }
 static void on_fwd_clicked(WMWidget *w, void *data) { (void)w; action_forward(data); }
 static void on_up_clicked(WMWidget *w, void *data) { (void)w; action_up(data); }
 static void on_home_clicked(WMWidget *w, void *data) { (void)w; action_home(data); }
 static void on_refresh_clicked(WMWidget *w, void *data) { (void)w; action_refresh(data); }
 static void on_go_clicked(WMWidget *w, void *data) { (void)w; action_go_path_bar(data); }
-static void on_open_clicked(WMWidget *w, void *data) { (void)w; open_selected_entry(data); }
-static void on_mkdir_clicked(WMWidget *w, void *data) { (void)w; action_mkdir(data); }
-static void on_rename_clicked(WMWidget *w, void *data) { (void)w; action_rename(data); }
-static void on_copy_clicked(WMWidget *w, void *data) { (void)w; action_clipboard_set(data, CLIP_COPY); }
-static void on_cut_clicked(WMWidget *w, void *data) { (void)w; action_clipboard_set(data, CLIP_CUT); }
-static void on_paste_clicked(WMWidget *w, void *data) { (void)w; action_paste(data); }
-static void on_delete_clicked(WMWidget *w, void *data) { (void)w; action_delete(data); }
-static void on_info_clicked(WMWidget *w, void *data) { (void)w; show_info_dialog(data); }
 static void on_hidden_toggled(WMWidget *w, void *data) { (void)w; action_toggle_hidden(data, false); }
-
-static void on_sort_changed(WMWidget *w, void *data) {
-    (void)w;
-    AppState *app = data;
-    int idx = WMGetPopUpButtonSelectedItem(app->sort_popup);
-    if (idx < 0 || idx > (int)SORT_TYPE_ASC) {
-        return;
-    }
-    app->sort_mode = (SortMode)idx;
-    const FileEntry *e = get_selected_entry(app);
-    char prev_name[NAME_MAX + 1] = {0};
-    if (e) {
-        snprintf(prev_name, sizeof(prev_name), "%s", e->name);
-    }
-    reload_directory(app, app->listing.path, false, prev_name[0] ? prev_name : NULL);
-}
 
 static void on_place_selected(WMWidget *w, void *data) {
     (void)w;
@@ -675,24 +736,6 @@ static void on_place_selected(WMWidget *w, void *data) {
     }
 }
 
-static void on_file_selected(WMWidget *w, void *data) {
-    (void)w;
-    AppState *app = data;
-    if (app->updating_ui) {
-        return;
-    }
-    app->selected_row = WMGetListSelectedItemRow(app->file_list);
-    update_button_states(app);
-    update_status_summary(app);
-}
-
-static void on_file_double_clicked(WMWidget *w, void *data) {
-    (void)w;
-    AppState *app = data;
-    app->selected_row = WMGetListSelectedItemRow(app->file_list);
-    open_selected_entry(app);
-}
-
 static void layout_widgets(AppState *app, int win_w, int win_h) {
     if (win_w < MIN_WIN_W) {
         win_w = MIN_WIN_W;
@@ -703,107 +746,72 @@ static void layout_widgets(AppState *app, int win_w, int win_h) {
 
     int inner_w = win_w - 2 * PAD;
 
-    /* Row 1: Navigation toolbar */
+    /* Single sleek navigation toolbar */
     WMMoveWidget(app->nav_frame, PAD, PAD);
     WMResizeWidget(app->nav_frame, (unsigned int)inner_w, NAV_H);
 
-    WMMoveWidget(app->back_btn, 6, 6);
-    WMResizeWidget(app->back_btn, 32, 26);
+    WMMoveWidget(app->back_btn, 6, 7);
+    WMResizeWidget(app->back_btn, 30, 26);
 
-    WMMoveWidget(app->fwd_btn, 42, 6);
-    WMResizeWidget(app->fwd_btn, 32, 26);
+    WMMoveWidget(app->fwd_btn, 40, 7);
+    WMResizeWidget(app->fwd_btn, 30, 26);
 
-    WMMoveWidget(app->up_btn, 78, 6);
-    WMResizeWidget(app->up_btn, 50, 26);
+    WMMoveWidget(app->up_btn, 74, 7);
+    WMResizeWidget(app->up_btn, 48, 26);
 
-    WMMoveWidget(app->home_btn, 132, 6);
-    WMResizeWidget(app->home_btn, 54, 26);
+    WMMoveWidget(app->home_btn, 126, 7);
+    WMResizeWidget(app->home_btn, 52, 26);
 
-    WMMoveWidget(app->refresh_btn, 190, 6);
-    WMResizeWidget(app->refresh_btn, 46, 26);
-
-    int go_x = inner_w - 6 - 44;
-    int path_x = 242;
-    int path_w = go_x - 6 - path_x;
-    if (path_w < 80) {
-        path_w = 80;
+    int chk_w = 88;
+    int chk_x = inner_w - 6 - chk_w;
+    int ref_w = 44;
+    int ref_x = chk_x - 6 - ref_w;
+    int go_w = 42;
+    int go_x = ref_x - 4 - go_w;
+    int path_x = 186;
+    int path_w = go_x - 4 - path_x;
+    if (path_w < 100) {
+        path_w = 100;
     }
-    WMMoveWidget(app->path_field, path_x, 7);
+
+    WMMoveWidget(app->path_field, path_x, 8);
     WMResizeWidget(app->path_field, (unsigned int)path_w, 24);
 
-    WMMoveWidget(app->go_btn, go_x, 6);
-    WMResizeWidget(app->go_btn, 44, 26);
+    WMMoveWidget(app->go_btn, go_x, 7);
+    WMResizeWidget(app->go_btn, (unsigned int)go_w, 26);
 
-    /* Row 2: Action & View bar */
-    int action_y = PAD + NAV_H + 6;
-    WMMoveWidget(app->action_frame, PAD, action_y);
-    WMResizeWidget(app->action_frame, (unsigned int)inner_w, ACTION_H);
+    WMMoveWidget(app->refresh_btn, ref_x, 7);
+    WMResizeWidget(app->refresh_btn, (unsigned int)ref_w, 26);
 
-    WMMoveWidget(app->open_btn, 6, 6);
-    WMResizeWidget(app->open_btn, 58, 26);
-
-    WMMoveWidget(app->mkdir_btn, 68, 6);
-    WMResizeWidget(app->mkdir_btn, 98, 26);
-
-    WMMoveWidget(app->rename_btn, 170, 6);
-    WMResizeWidget(app->rename_btn, 96, 26);
-
-    WMMoveWidget(app->copy_btn, 270, 6);
-    WMResizeWidget(app->copy_btn, 68, 26);
-
-    WMMoveWidget(app->cut_btn, 342, 6);
-    WMResizeWidget(app->cut_btn, 96, 26);
-
-    WMMoveWidget(app->paste_btn, 442, 6);
-    WMResizeWidget(app->paste_btn, 68, 26);
-
-    WMMoveWidget(app->delete_btn, 514, 6);
-    WMResizeWidget(app->delete_btn, 64, 26);
-
-    WMMoveWidget(app->info_btn, 582, 6);
-    WMResizeWidget(app->info_btn, 44, 26);
-
-    int sort_w = 112;
-    int sort_x = inner_w - 6 - sort_w;
-    int chk_w = 92;
-    int chk_x = sort_x - 8 - chk_w;
-    WMMoveWidget(app->hidden_chk, chk_x, 7);
+    WMMoveWidget(app->hidden_chk, chk_x, 8);
     WMResizeWidget(app->hidden_chk, (unsigned int)chk_w, 24);
 
-    WMMoveWidget(app->sort_popup, sort_x, 6);
-    WMResizeWidget(app->sort_popup, (unsigned int)sort_w, 26);
-
     /* Main content area */
-    int main_y = action_y + ACTION_H + 8;
+    int main_y = PAD + NAV_H + PAD;
     int status_y = win_h - PAD - STATUS_H;
     int main_h = status_y - PAD - main_y;
-    if (main_h < 120) {
-        main_h = 120;
+    if (main_h < 140) {
+        main_h = 140;
     }
 
     WMMoveWidget(app->places_label, PAD, main_y);
-    WMResizeWidget(app->places_label, SIDEBAR_W, HEADER_H);
+    WMResizeWidget(app->places_label, SIDEBAR_W, HDR_H);
 
-    WMMoveWidget(app->places_list, PAD, main_y + HEADER_H + 2);
-    WMResizeWidget(app->places_list, SIDEBAR_W, (unsigned int)(main_h - HEADER_H - 2));
+    WMMoveWidget(app->places_list, PAD, main_y + HDR_H + 2);
+    WMResizeWidget(app->places_list, SIDEBAR_W, (unsigned int)(main_h - HDR_H - 2));
 
     int right_x = PAD + SIDEBAR_W + PAD;
     int right_w = win_w - right_x - PAD;
-    if (right_w < 200) {
-        right_w = 200;
+    if (right_w < 240) {
+        right_w = 240;
     }
+    file_view_set_geometry(app->file_view, right_x, main_y, right_w, main_h);
 
-    WMMoveWidget(app->header_label, right_x, main_y);
-    WMResizeWidget(app->header_label, (unsigned int)right_w, HEADER_H);
-
-    WMMoveWidget(app->file_list, right_x, main_y + HEADER_H + 2);
-    WMResizeWidget(app->file_list, (unsigned int)right_w, (unsigned int)(main_h - HEADER_H - 2));
-
-    /* Bottom status bar */
+    /* Status bar */
     WMMoveWidget(app->status_frame, PAD, status_y);
     WMResizeWidget(app->status_frame, (unsigned int)inner_w, STATUS_H);
 
-    int clip_w = 260;
+    int clip_w = 240;
     int status_w = inner_w - 16 - clip_w - 8;
     if (status_w < 120) {
         status_w = 120;
@@ -830,6 +838,7 @@ static void on_window_configure(XEvent *event, void *data) {
     }
     app->last_w = w;
     app->last_h = h;
+    context_menu_hide(app->ctx_menu);
     layout_widgets(app, w, h);
 }
 
@@ -841,7 +850,9 @@ static void on_path_key_press(XEvent *event, void *data) {
     KeySym ks = XLookupKeysym(&event->xkey, 0);
     unsigned int mod = event->xkey.state;
 
-    if (ks == XK_Return || ks == XK_KP_Enter) {
+    if (ks == XK_Escape && context_menu_is_open(app->ctx_menu)) {
+        context_menu_hide(app->ctx_menu);
+    } else if (ks == XK_Return || ks == XK_KP_Enter) {
         action_go_path_bar(app);
     } else if ((mod & Mod1Mask) && ks == XK_Left) {
         action_back(app);
@@ -854,7 +865,7 @@ static void on_path_key_press(XEvent *event, void *data) {
     }
 }
 
-static void on_key_press(XEvent *event, void *data) {
+static void handle_key_event(XEvent *event, void *data) {
     AppState *app = data;
     if (!app || event->type != KeyPress) {
         return;
@@ -865,7 +876,9 @@ static void on_key_press(XEvent *event, void *data) {
     bool alt = ((mod & Mod1Mask) != 0);
     bool shift = ((mod & ShiftMask) != 0);
 
-    if (alt && ks == XK_Left) {
+    if (ks == XK_Escape && context_menu_is_open(app->ctx_menu)) {
+        context_menu_hide(app->ctx_menu);
+    } else if (alt && ks == XK_Left) {
         action_back(app);
     } else if (alt && ks == XK_Right) {
         action_forward(app);
@@ -897,11 +910,33 @@ static void on_key_press(XEvent *event, void *data) {
         action_up(app);
     } else if (ks == XK_Return || ks == XK_KP_Enter) {
         open_selected_entry(app);
+    } else if (ks == XK_Up) {
+        file_view_move_selection(app->file_view, -1);
+    } else if (ks == XK_Down) {
+        file_view_move_selection(app->file_view, 1);
+    } else if (ks == XK_Page_Up) {
+        int step = file_view_visible_rows(app->file_view);
+        file_view_move_selection(app->file_view, -(step > 1 ? step - 1 : 1));
+    } else if (ks == XK_Page_Down) {
+        int step = file_view_visible_rows(app->file_view);
+        file_view_move_selection(app->file_view, step > 1 ? step - 1 : 1);
+    } else if (ks == XK_Home) {
+        file_view_select_edge(app->file_view, false);
+    } else if (ks == XK_End) {
+        file_view_select_edge(app->file_view, true);
     }
 }
 
 static void cleanup_app(AppState *app) {
+    if (app->ctx_menu) {
+        context_menu_destroy(app->ctx_menu);
+        app->ctx_menu = NULL;
+    }
     close_info_dialog(app);
+    if (app->file_view) {
+        file_view_destroy(app->file_view);
+        app->file_view = NULL;
+    }
     dir_listing_free(&app->listing);
     history_free(&app->history);
     places_free(&app->places);
@@ -909,8 +944,7 @@ static void cleanup_app(AppState *app) {
 
 static void on_close_window(WMWidget *w, void *data) {
     (void)w;
-    AppState *app = data;
-    cleanup_app(app);
+    cleanup_app(data);
     exit(0);
 }
 
@@ -940,6 +974,7 @@ int main(int argc, char **argv) {
     places_init(&app.places);
 
     app.scr = WMCreateScreen(dpy, DefaultScreen(dpy));
+    app.ctx_menu = context_menu_create(app.scr);
 
     app.win = WMCreateWindow(app.scr, "mainWindow");
     WMSetWindowTitle(app.win, "wmfb");
@@ -947,7 +982,7 @@ int main(int argc, char **argv) {
     WMResizeWidget(app.win, INIT_WIN_W, INIT_WIN_H);
     WMSetWindowCloseAction(app.win, on_close_window, &app);
 
-    /* Row 1: Navigation frame */
+    /* Single sleek navigation toolbar */
     app.nav_frame = WMCreateFrame(app.win);
     WMSetFrameRelief(app.nav_frame, WRRaised);
 
@@ -955,56 +990,33 @@ int main(int argc, char **argv) {
     app.fwd_btn = make_cmd_btn(app.nav_frame, ">", on_fwd_clicked, &app);
     app.up_btn = make_cmd_btn(app.nav_frame, "Hoch", on_up_clicked, &app);
     app.home_btn = make_cmd_btn(app.nav_frame, "Home", on_home_clicked, &app);
-    app.refresh_btn = make_cmd_btn(app.nav_frame, "Neu", on_refresh_clicked, &app);
-
     app.path_field = WMCreateTextField(app.nav_frame);
     app.go_btn = make_cmd_btn(app.nav_frame, "Los", on_go_clicked, &app);
+    app.refresh_btn = make_cmd_btn(app.nav_frame, "Neu", on_refresh_clicked, &app);
 
-    /* Row 2: Action & View frame */
-    app.action_frame = WMCreateFrame(app.win);
-    WMSetFrameRelief(app.action_frame, WRGroove);
-
-    app.open_btn = make_cmd_btn(app.action_frame, "Öffnen", on_open_clicked, &app);
-    app.mkdir_btn = make_cmd_btn(app.action_frame, "Neuer Ordner", on_mkdir_clicked, &app);
-    app.rename_btn = make_cmd_btn(app.action_frame, "Umbenennen", on_rename_clicked, &app);
-    app.copy_btn = make_cmd_btn(app.action_frame, "Kopieren", on_copy_clicked, &app);
-    app.cut_btn = make_cmd_btn(app.action_frame, "Ausschneiden", on_cut_clicked, &app);
-    app.paste_btn = make_cmd_btn(app.action_frame, "Einfügen", on_paste_clicked, &app);
-    app.delete_btn = make_cmd_btn(app.action_frame, "Löschen", on_delete_clicked, &app);
-    app.info_btn = make_cmd_btn(app.action_frame, "Info", on_info_clicked, &app);
-
-    app.hidden_chk = WMCreateSwitchButton(app.action_frame);
+    app.hidden_chk = WMCreateSwitchButton(app.nav_frame);
     WMSetButtonText(app.hidden_chk, "Versteckte");
     WMSetButtonSelected(app.hidden_chk, 0);
     WMSetButtonAction(app.hidden_chk, on_hidden_toggled, &app);
 
-    app.sort_popup = WMCreatePopUpButton(app.action_frame);
-    WMAddPopUpButtonItem(app.sort_popup, "Name A-Z");
-    WMAddPopUpButtonItem(app.sort_popup, "Name Z-A");
-    WMAddPopUpButtonItem(app.sort_popup, "Größe groß");
-    WMAddPopUpButtonItem(app.sort_popup, "Größe klein");
-    WMAddPopUpButtonItem(app.sort_popup, "Neueste");
-    WMAddPopUpButtonItem(app.sort_popup, "Typ A-Z");
-    WMSetPopUpButtonSelectedItem(app.sort_popup, (int)SORT_NAME_ASC);
-    WMSetPopUpButtonAction(app.sort_popup, on_sort_changed, &app);
-
-    /* Main content area */
+    /* Places sidebar */
     app.places_label = WMCreateLabel(app.win);
-    WMSetLabelRelief(app.places_label, WRSunken);
+    WMSetLabelRelief(app.places_label, WRRaised);
     WMSetLabelText(app.places_label, " Orte");
 
     app.places_list = WMCreateList(app.win);
     WMSetListAllowEmptySelection(app.places_list, True);
     WMSetListAction(app.places_list, on_place_selected, &app);
 
-    app.header_label = WMCreateLabel(app.win);
-    WMSetLabelRelief(app.header_label, WRSunken);
-    WMSetLabelText(app.header_label, " Typ / Name   |   Größe   |   Geändert   |   Rechte");
-
-    app.file_list = WMCreateList(app.win);
-    WMSetListAllowEmptySelection(app.file_list, True);
-    WMSetListAction(app.file_list, on_file_selected, &app);
-    WMSetListDoubleAction(app.file_list, on_file_double_clicked, &app);
+    /* Multi-column file table view */
+    app.file_view = file_view_create(app.scr, app.win);
+    file_view_set_callbacks(app.file_view,
+                            on_file_view_select,
+                            on_file_view_open,
+                            on_file_view_context,
+                            on_file_view_sort,
+                            handle_key_event,
+                            &app);
 
     /* Status bar */
     app.status_frame = WMCreateFrame(app.win);
@@ -1014,35 +1026,33 @@ int main(int argc, char **argv) {
     WMSetLabelText(app.status_label, "Bereit.");
 
     app.clip_label = WMCreateLabel(app.status_frame);
+    WMSetLabelTextAlignment(app.clip_label, WARight);
     WMSetLabelText(app.clip_label, "");
 
-    /* Initial geometry before mapping */
     app.last_w = INIT_WIN_W;
     app.last_h = INIT_WIN_H;
     layout_widgets(&app, INIT_WIN_W, INIT_WIN_H);
 
     WMRealizeWidget(app.win);
     WMMapSubwidgets(app.nav_frame);
-    WMMapSubwidgets(app.action_frame);
     WMMapSubwidgets(app.status_frame);
+    file_view_realize(app.file_view);
     WMMapSubwidgets(app.win);
     WMMapWidget(app.win);
 
-    /* Events for window resize and keyboard shortcuts */
     WMCreateEventHandler(WMWidgetView(app.win), StructureNotifyMask, on_window_configure, &app);
-    WMCreateEventHandler(WMWidgetView(app.win), KeyPressMask, on_key_press, &app);
-    WMCreateEventHandler(WMWidgetView(app.file_list), KeyPressMask, on_key_press, &app);
-    WMCreateEventHandler(WMWidgetView(app.places_list), KeyPressMask, on_key_press, &app);
+    WMCreateEventHandler(WMWidgetView(app.win), KeyPressMask, handle_key_event, &app);
+    WMCreateEventHandler(WMWidgetView(app.places_list), KeyPressMask, handle_key_event, &app);
     WMCreateEventHandler(WMWidgetView(app.path_field), KeyPressMask, on_path_key_press, &app);
 
     populate_places_list(&app);
 
     const char *start_dir = (argc > 1 && argv[1] && argv[1][0] != '\0') ? argv[1] : fs_home_dir();
-    if (!reload_directory(&app, start_dir, true, NULL)) {
-        reload_directory(&app, fs_home_dir(), true, NULL);
+    if (!reload_directory(&app, start_dir, true, NULL, true)) {
+        reload_directory(&app, fs_home_dir(), true, NULL, true);
     }
 
-    WMSetFocusToWidget(app.file_list);
+    WMSetFocusToWidget(file_view_widget(app.file_view));
     WMScreenMainLoop(app.scr);
 
     cleanup_app(&app);

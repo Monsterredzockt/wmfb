@@ -229,6 +229,27 @@ static int compare_entries(const void *pa, const void *pb) {
                 cmp = -1;
             }
             break;
+        case SORT_MTIME_ASC:
+            if (a->mtime < b->mtime) {
+                cmp = -1;
+            } else if (a->mtime > b->mtime) {
+                cmp = 1;
+            }
+            break;
+        case SORT_MODE_ASC:
+            if ((a->mode & 07777) < (b->mode & 07777)) {
+                cmp = -1;
+            } else if ((a->mode & 07777) > (b->mode & 07777)) {
+                cmp = 1;
+            }
+            break;
+        case SORT_MODE_DESC:
+            if ((a->mode & 07777) < (b->mode & 07777)) {
+                cmp = 1;
+            } else if ((a->mode & 07777) > (b->mode & 07777)) {
+                cmp = -1;
+            }
+            break;
         case SORT_TYPE_ASC:
             cmp = strcasecmp(file_extension(a->name), file_extension(b->name));
             break;

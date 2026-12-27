@@ -22,7 +22,10 @@ typedef enum {
     SORT_SIZE_DESC,
     SORT_SIZE_ASC,
     SORT_MTIME_DESC,
-    SORT_TYPE_ASC
+    SORT_MTIME_ASC,
+    SORT_TYPE_ASC,
+    SORT_MODE_ASC,
+    SORT_MODE_DESC
 } SortMode;
 
 typedef struct {
