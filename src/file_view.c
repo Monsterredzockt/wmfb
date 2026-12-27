@@ -422,9 +422,9 @@ static void render_rows(FileView *fv) {
         if (e->is_parent) {
             snprintf(raw_name, sizeof(raw_name), "..");
             name_font = fv->font_bold;
-            snprintf(size_buf, sizeof(size_buf), "");
-            snprintf(date_buf, sizeof(date_buf), "");
-            snprintf(mode_buf, sizeof(mode_buf), "");
+            size_buf[0] = '\0';
+            date_buf[0] = '\0';
+            mode_buf[0] = '\0';
         } else {
             if (e->is_symlink && e->is_dir) {
                 snprintf(raw_name, sizeof(raw_name), "%s/@ -> %s", e->name, e->link_target);
